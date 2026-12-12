@@ -39,8 +39,6 @@ async function launchBrowser() {
       "--disable-background-networking",
       "--disable-sync",
       "--mute-audio",
-      "--single-process",
-      "--no-zygote",
       "--disable-software-rasterizer",
       "--disable-features=site-per-process,TranslateUI,AudioServiceOutOfProcess",
       "--disable-component-update",
@@ -48,7 +46,6 @@ async function launchBrowser() {
       "--disable-domain-reliability",
       "--disable-breakpad",
       "--no-first-run",
-      "--renderer-process-limit=1",
       "--js-flags=--max-old-space-size=128",
     ],
   });
