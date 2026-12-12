@@ -9,7 +9,7 @@ COPY . .
 
 ENV PORT=10000 \
     NODE_ENV=production \
-    NODE_OPTIONS=--max-old-space-size=64
+    NODE_OPTIONS=--max-old-space-size=256
 EXPOSE 10000
 
 CMD ["node", "server.js"]
