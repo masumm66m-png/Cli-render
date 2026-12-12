@@ -12,6 +12,7 @@ const PASSWORD = process.env.LAMIX_PASSWORD;
 const API_SECRET = process.env.API_SECRET;
 const CACHE_TTL_MS = Number(process.env.CACHE_TTL_MS || 30000);
 const KEEPALIVE_MS = Number(process.env.KEEPALIVE_MS || 600000);
+const NAV_TIMEOUT_MS = Number(process.env.NAV_TIMEOUT_MS || 60000); // page loads on a slow panel can exceed 30s
 
 if (!USERNAME || !PASSWORD) console.error("[startup] Missing LAMIX_USERNAME or LAMIX_PASSWORD.");
 if (!API_SECRET) console.error("[startup] Missing API_SECRET. Requests will be rejected.");
@@ -78,7 +79,7 @@ async function login() {
   context = await newContext();
   const p = await context.newPage();
   try {
-    await p.goto(LOGIN_URL, { waitUntil: "domcontentloaded", timeout: 30000 });
+    await p.goto(LOGIN_URL, { waitUntil: "domcontentloaded", timeout: NAV_TIMEOUT_MS });
     const passField = p.locator('input[type="password"]:visible').first();
     await passField.waitFor({ state: "visible", timeout: 20000 });
 
@@ -149,13 +150,13 @@ function findInput(p) {
 async function openSearchPage() {
   if (!context) await login();
   page = await context.newPage();
-  await page.goto(`${BASE_URL}${CLI_SEARCH_PATH}`, { waitUntil: "domcontentloaded", timeout: 30000 });
+  await page.goto(`${BASE_URL}${CLI_SEARCH_PATH}`, { waitUntil: "domcontentloaded", timeout: NAV_TIMEOUT_MS });
   if (await hasPasswordBox(page)) {
     await page.close().catch(() => {});
     page = null;
     await login();
     page = await context.newPage();
-    await page.goto(`${BASE_URL}${CLI_SEARCH_PATH}`, { waitUntil: "domcontentloaded", timeout: 30000 });
+    await page.goto(`${BASE_URL}${CLI_SEARCH_PATH}`, { waitUntil: "domcontentloaded", timeout: NAV_TIMEOUT_MS });
     if (await hasPasswordBox(page)) throw new Error("SESSION_EXPIRED");
   }
   await findInput(page).waitFor({ state: "visible", timeout: 15000 });
@@ -320,11 +321,29 @@ setInterval(() => {
   enqueue(async () => {
     try {
       const p = await ensurePage();
-      await p.reload({ waitUntil: "domcontentloaded", timeout: 30000 });
+      try {
+        await p.reload({ waitUntil: "domcontentloaded", timeout: NAV_TIMEOUT_MS });
+      } catch (e) {
+        console.error("[keepalive] reload failed, retrying once:", e && e.message);
+        await p.reload({ waitUntil: "domcontentloaded", timeout: NAV_TIMEOUT_MS });
+      }
       if (await hasPasswordBox(p)) throw new Error("SESSION_EXPIRED");
     } catch (e) {
       console.error("[keepalive] resetting:", e && e.message);
-      await resetAll();
+      if (e && e.message === "SESSION_EXPIRED") {
+        await resetAll();
+      } else {
+        // The panel was only slow: drop the page but keep the logged-in session.
+        if (page) await page.close().catch(() => {});
+        page = null;
+      }
+      // Warm up again now so the next real search does not pay for it.
+      try {
+        await ensurePage();
+        console.log("[keepalive] re-warmed");
+      } catch (e2) {
+        console.error("[keepalive] re-warm failed:", e2 && e2.message);
+      }
     }
   });
 }, KEEPALIVE_MS);
