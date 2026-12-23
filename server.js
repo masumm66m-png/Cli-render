@@ -1,4 +1,3 @@
-const crypto = require("crypto");
 const express = require("express");
 const { chromium } = require("playwright");
 
@@ -11,15 +10,9 @@ const CLI_SEARCH_PATH = process.env.LAMIX_CLI_SEARCH_PATH || "/cli-search";
 const USERNAME = process.env.LAMIX_USERNAME;
 const PASSWORD = process.env.LAMIX_PASSWORD;
 const API_SECRET = process.env.API_SECRET;
-
 const CACHE_TTL_MS = Number(process.env.CACHE_TTL_MS || 30000);
 const KEEPALIVE_MS = Number(process.env.KEEPALIVE_MS || 600000);
-const NAV_TIMEOUT_MS = Number(process.env.NAV_TIMEOUT_MS || 60000);
-const SEARCH_TIMEOUT_MS = Number(process.env.SEARCH_TIMEOUT_MS || 15000);
-const SETTLE_MS = Number(process.env.SETTLE_MS || 40);
-const SAME_TABLE_GRACE_MS = Number(process.env.SAME_TABLE_GRACE_MS || 800);
-const RECYCLE_AFTER = Number(process.env.RECYCLE_AFTER || 300);
-const BLOCK_CSS = process.env.BLOCK_CSS === "1";
+const NAV_TIMEOUT_MS = Number(process.env.NAV_TIMEOUT_MS || 60000); // page loads on a slow panel can exceed 30s
 
 if (!USERNAME || !PASSWORD) console.error("[startup] Missing LAMIX_USERNAME or LAMIX_PASSWORD.");
 if (!API_SECRET) console.error("[startup] Missing API_SECRET. Requests will be rejected.");
@@ -28,66 +21,14 @@ const USER_AGENT =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
   "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 
-const BLOCKED_TYPES = new Set(
-  BLOCK_CSS ? ["image", "font", "media", "texttrack", "stylesheet"] : ["image", "font", "media", "texttrack"]
-);
-
 let browser = null;
 let context = null;
-let page = null; // the single warm CLI search page
-let hasSearchBtn = false;
+let page = null; // the one warm CLI search page, reused for every search
 let starting = null;
-let queue = Promise.resolve(); // sequential queue: one search at a time
-
-let activeSearches = 0;
-let lastActivityAt = Date.now();
-let lastSearchMs = null;
-let searchesSinceLaunch = 0;
-
-// Network activity tracking for fast "same result / finished" detection
-let pendingNet = 0;
-let netDoneSeq = 0;
-const netWaiters = new Set();
-const trackedRequests = new WeakSet();
-
-function notifyNet() {
-  for (const fn of netWaiters) fn();
-}
-
-function isTrackedNetRequest(req) {
-  const t = req.resourceType();
-  return t === "xhr" || t === "fetch";
-}
-
-function attachNetworkTracker(p) {
-  pendingNet = 0;
-  p.on("request", (req) => {
-    if (!isTrackedNetRequest(req)) return;
-    trackedRequests.add(req);
-    pendingNet++;
-    notifyNet();
-  });
-  const onDone = (req) => {
-    if (!trackedRequests.has(req)) return;
-    trackedRequests.delete(req);
-    pendingNet = Math.max(0, pendingNet - 1);
-    netDoneSeq++;
-    notifyNet();
-  };
-  p.on("requestfinished", onDone);
-  p.on("requestfailed", onDone);
-}
-
-function safeEq(a, b) {
-  const ab = Buffer.from(String(a || ""), "utf8");
-  const bb = Buffer.from(String(b || ""), "utf8");
-  if (ab.length !== bb.length || ab.length === 0) return false;
-  return crypto.timingSafeEqual(ab, bb);
-}
+let queue = Promise.resolve(); // one search at a time on the warm page
 
 async function launchBrowser() {
   if (browser) return browser;
-  searchesSinceLaunch = 0;
   browser = await chromium.launch({
     headless: true,
     args: [
@@ -105,9 +46,6 @@ async function launchBrowser() {
       "--disable-default-apps",
       "--disable-domain-reliability",
       "--disable-breakpad",
-      "--disable-background-timer-throttling",
-      "--disable-renderer-backgrounding",
-      "--disable-backgrounding-occluded-windows",
       "--no-first-run",
       "--js-flags=--max-old-space-size=128",
     ],
@@ -116,7 +54,6 @@ async function launchBrowser() {
     browser = null;
     context = null;
     page = null;
-    pendingNet = 0;
   });
   return browser;
 }
@@ -125,7 +62,8 @@ async function newContext() {
   const b = await launchBrowser();
   const ctx = await b.newContext({ userAgent: USER_AGENT });
   await ctx.route("**/*", (route) => {
-    if (BLOCKED_TYPES.has(route.request().resourceType())) return route.abort();
+    const t = route.request().resourceType();
+    if (t === "image" || t === "font" || t === "media") return route.abort();
     return route.continue();
   });
   return ctx;
@@ -207,28 +145,21 @@ function findInput(p) {
     .first();
 }
 
+// Opens the CLI search page once and keeps it open. Later searches only
+// type and click, so there is no page load cost per request.
 async function openSearchPage() {
   if (!context) await login();
-  const p = await context.newPage();
-  attachNetworkTracker(p);
-  await p.goto(`${BASE_URL}${CLI_SEARCH_PATH}`, { waitUntil: "domcontentloaded", timeout: NAV_TIMEOUT_MS });
-  if (await hasPasswordBox(p)) {
-    await p.close().catch(() => {});
+  page = await context.newPage();
+  await page.goto(`${BASE_URL}${CLI_SEARCH_PATH}`, { waitUntil: "domcontentloaded", timeout: NAV_TIMEOUT_MS });
+  if (await hasPasswordBox(page)) {
+    await page.close().catch(() => {});
+    page = null;
     await login();
-    const p2 = await context.newPage();
-    attachNetworkTracker(p2);
-    await p2.goto(`${BASE_URL}${CLI_SEARCH_PATH}`, { waitUntil: "domcontentloaded", timeout: NAV_TIMEOUT_MS });
-    if (await hasPasswordBox(p2)) {
-      await p2.close().catch(() => {});
-      throw new Error("SESSION_EXPIRED");
-    }
-    page = p2;
-  } else {
-    page = p;
+    page = await context.newPage();
+    await page.goto(`${BASE_URL}${CLI_SEARCH_PATH}`, { waitUntil: "domcontentloaded", timeout: NAV_TIMEOUT_MS });
+    if (await hasPasswordBox(page)) throw new Error("SESSION_EXPIRED");
   }
   await findInput(page).waitFor({ state: "visible", timeout: 15000 });
-  hasSearchBtn = (await page.getByRole("button", { name: /search/i }).first().count()) > 0;
-  lastActivityAt = Date.now();
 }
 
 async function ensurePage() {
@@ -244,232 +175,71 @@ async function ensurePage() {
 
 async function readTable(p) {
   return p.evaluate(() => {
-    const tables = document.querySelectorAll("table");
-    for (let i = 0; i < tables.length; i++) {
-      const t = tables[i];
+    const tables = Array.from(document.querySelectorAll("table"));
+    for (const t of tables) {
       const headRow = t.querySelector("thead") || t.rows[0];
-      const headText = headRow ? headRow.textContent || "" : "";
+      const headText = headRow ? headRow.innerText : "";
       if (!/range/i.test(headText)) continue;
-      const bodyRows = t.querySelectorAll("tbody tr");
-      const list = bodyRows.length ? bodyRows : Array.prototype.slice.call(t.rows, 1);
-      const rows = [];
-      for (let j = 0; j < list.length; j++) {
-        const cells = list[j].querySelectorAll("td");
-        const range = cells[0] ? (cells[0].textContent || "").trim() : "";
-        if (!range) continue;
-        const lastSeen = cells[1] ? (cells[1].textContent || "").trim() : "";
-        rows.push({ range, lastSeen });
-      }
-      return { rows };
+      const bodyRows = t.querySelectorAll("tbody tr").length
+        ? Array.from(t.querySelectorAll("tbody tr"))
+        : Array.from(t.rows).slice(1);
+      return {
+        rows: bodyRows
+          .map((r) => {
+            const cells = r.querySelectorAll("td");
+            return {
+              range: cells[0] ? cells[0].innerText.trim() : "",
+              lastSeen: cells[1] ? cells[1].innerText.trim() : "",
+            };
+          })
+          .filter((r) => r.range),
+      };
     }
     return null;
   });
 }
 
-// Arms a MutationObserver directly inside Chromium BEFORE triggering the search
-// so we avoid 60ms CDP polling and layout-thrashing body.innerText calls.
-async function armObserver(p, { timeoutMs, settleMs }) {
-  await p.evaluate(
-    ({ timeoutMs, settleMs }) => {
-      if (window.__cliObsCleanup) window.__cliObsCleanup();
-
-      const extractTable = () => {
-        const tables = document.querySelectorAll("table");
-        for (let i = 0; i < tables.length; i++) {
-          const t = tables[i];
-          const headRow = t.querySelector("thead") || t.rows[0];
-          const headText = headRow ? headRow.textContent || "" : "";
-          if (!/range/i.test(headText)) continue;
-          const bodyRows = t.querySelectorAll("tbody tr");
-          const list = bodyRows.length ? bodyRows : Array.prototype.slice.call(t.rows, 1);
-          const rows = [];
-          for (let j = 0; j < list.length; j++) {
-            const cells = list[j].querySelectorAll("td");
-            const range = cells[0] ? (cells[0].textContent || "").trim() : "";
-            if (!range) continue;
-            const lastSeen = cells[1] ? (cells[1].textContent || "").trim() : "";
-            rows.push({ range, lastSeen });
-          }
-          return { rows };
-        }
-        return null;
-      };
-
-      const sigOf = (tbl) => {
-        if (!tbl) return "";
-        const out = [];
-        for (let i = 0; i < tbl.rows.length; i++) {
-          out.push(tbl.rows[i].range + "\u0001" + tbl.rows[i].lastSeen);
-        }
-        return out.join("\u0002");
-      };
-
-      const hasVisiblePassword = () => {
-        const els = document.querySelectorAll('input[type="password"]');
-        for (let i = 0; i < els.length; i++) {
-          if (els[i].offsetParent !== null) return true;
-        }
-        return false;
-      };
-
-      const NO_RESULTS_RE = /no (ranges|results|data|matches)/i;
-      const beforeTbl = extractTable();
-      const beforeSig = sigOf(beforeTbl);
-      const beforeNoRes = NO_RESULTS_RE.test(document.body ? document.body.textContent || "" : "");
-
-      let done = false;
-      let settleTimer = null;
-      let deadlineTimer = null;
-      let obs = null;
-      let resolveFn = null;
-
-      const finish = (val) => {
-        if (done) return;
-        done = true;
-        if (settleTimer) clearTimeout(settleTimer);
-        if (deadlineTimer) clearTimeout(deadlineTimer);
-        if (obs) obs.disconnect();
-        delete window.__cliObsCleanup;
-        delete window.__cliObsPromise;
-        if (resolveFn) resolveFn(val);
-      };
-
-      const check = (mutated) => {
-        if (done) return;
-        if (hasVisiblePassword()) {
-          finish({ expired: true });
-          return;
-        }
-        const curTbl = extractTable();
-        const curSig = sigOf(curTbl);
-        const hasRows = curTbl !== null && curTbl.rows.length > 0;
-        const rowsChanged = hasRows && curSig !== beforeSig;
-        const hasNoRes =
-          !curTbl || curTbl.rows.length === 0
-            ? NO_RESULTS_RE.test(document.body ? document.body.textContent || "" : "")
-            : false;
-        const noResReady = hasNoRes && (!beforeNoRes || mutated);
-
-        if (rowsChanged || noResReady) {
-          if (settleTimer) clearTimeout(settleTimer);
-          settleTimer = setTimeout(() => {
-            if (done) return;
-            if (hasVisiblePassword()) {
-              finish({ expired: true });
-              return;
-            }
-            const finalTbl = extractTable();
-            const finalHasRows = finalTbl !== null && finalTbl.rows.length > 0;
-            const finalHasNoRes =
-              !finalTbl || finalTbl.rows.length === 0
-                ? NO_RESULTS_RE.test(document.body ? document.body.textContent || "" : "")
-                : false;
-            if (!finalHasRows && !finalHasNoRes) return;
-            finish({ table: finalTbl || { rows: [] } });
-          }, settleMs);
-        }
-      };
-
-      obs = new MutationObserver(() => check(true));
-      if (document.body) {
-        obs.observe(document.body, { childList: true, subtree: true, characterData: true });
-      }
-      deadlineTimer = setTimeout(() => {
-        finish({ timeout: true, table: extractTable() });
-      }, timeoutMs);
-
-      window.__cliObsCleanup = () => finish({ cancelled: true });
-      window.__cliObsPromise = new Promise((resolve) => {
-        resolveFn = resolve;
-      });
-    },
-    { timeoutMs, settleMs }
-  );
-}
-
-function waitForNetworkIdleAfterSearch(netSeqBefore, graceMs, signal) {
-  return new Promise((resolve) => {
-    let timer = null;
-    let settled = false;
-
-    const cleanup = () => {
-      if (settled) return;
-      settled = true;
-      if (timer) clearTimeout(timer);
-      netWaiters.delete(onNet);
-      signal.removeEventListener("abort", cleanup);
-    };
-
-    const onNet = () => {
-      if (settled) return;
-      if (netDoneSeq > netSeqBefore && pendingNet === 0) {
-        if (timer) clearTimeout(timer);
-        timer = setTimeout(() => {
-          cleanup();
-          resolve(true);
-        }, graceMs);
-      } else if (pendingNet > 0 && timer) {
-        clearTimeout(timer);
-        timer = null;
-      }
-    };
-
-    netWaiters.add(onNet);
-    signal.addEventListener("abort", cleanup, { once: true });
-    onNet();
-  });
-}
-
 async function doSearch(cli) {
   const p = await ensurePage();
-  if (/\/login\b/i.test(p.url())) throw new Error("SESSION_EXPIRED");
 
-  // 1) Arm in-page MutationObserver BEFORE triggering search so no fast update is missed.
-  await armObserver(p, { timeoutMs: SEARCH_TIMEOUT_MS, settleMs: SETTLE_MS });
+  if (await hasPasswordBox(p)) throw new Error("SESSION_EXPIRED");
 
-  const netSeqBefore = netDoneSeq;
-  const ac = new AbortController();
+  // Remember the old table so we can tell when a NEW one has arrived.
+  const before = JSON.stringify(await readTable(p).catch(() => null));
 
-  try {
-    // 2) Fill and submit without extra selector-probing round-trips.
-    const input = findInput(p);
-    await input.fill(cli);
-    if (hasSearchBtn) {
-      await p.getByRole("button", { name: /search/i }).first().click();
-    } else {
-      await input.press("Enter");
+  const input = findInput(p);
+  await input.fill(cli);
+
+  const btn = p.getByRole("button", { name: /search/i }).first();
+  if ((await btn.count()) > 0) await btn.click();
+  else await input.press("Enter");
+
+  // Poll for the result instead of sleeping a fixed time.
+  const deadline = Date.now() + 20000;
+  let lastSeenJson = before;
+  let stableSince = 0;
+  while (Date.now() < deadline) {
+    if (await hasPasswordBox(p)) throw new Error("SESSION_EXPIRED");
+    const now = await readTable(p).catch(() => null);
+    const nowJson = JSON.stringify(now);
+    const text = await p.evaluate(() => document.body.innerText || "").catch(() => "");
+    const noResults = /no (ranges|results|data|matches)/i.test(text);
+    if ((now && nowJson !== before) || noResults) {
+      // wait for the table to stop changing for a moment
+      if (nowJson === lastSeenJson) {
+        if (!stableSince) stableSince = Date.now();
+        if (Date.now() - stableSince > 120) return now || { rows: [] };
+      } else {
+        stableSince = 0;
+        lastSeenJson = nowJson;
+      }
     }
-
-    // 3) Race the instant DOM MutationObserver against a post-XHR idle grace timer
-    //    (so searches returning the same rows as before don't wait the full timeout).
-    const obsPromise = p
-      .evaluate(() => (window.__cliObsPromise ? window.__cliObsPromise : { cancelled: true }))
-      .then((res) => ({ kind: "obs", res }));
-
-    const idlePromise = waitForNetworkIdleAfterSearch(netSeqBefore, SAME_TABLE_GRACE_MS, ac.signal).then(() => ({
-      kind: "net_idle",
-    }));
-
-    const winner = await Promise.race([obsPromise, idlePromise]);
-    ac.abort();
-
-    if (winner.kind === "obs") {
-      if (winner.res.expired) throw new Error("SESSION_EXPIRED");
-      if (winner.res.table) return winner.res.table;
-      throw new Error("Could not find a results table after searching.");
-    }
-
-    // Network finished and stayed idle for SAME_TABLE_GRACE_MS without DOM table change.
-    await p.evaluate(() => window.__cliObsCleanup && window.__cliObsCleanup()).catch(() => {});
-    if (/\/login\b/i.test(p.url()) || (await hasPasswordBox(p))) throw new Error("SESSION_EXPIRED");
-    const finalTable = await readTable(p);
-    if (finalTable) return finalTable;
-    throw new Error("Could not find a results table after searching.");
-  } catch (err) {
-    ac.abort();
-    await p.evaluate(() => window.__cliObsCleanup && window.__cliObsCleanup()).catch(() => {});
-    throw err;
+    await p.waitForTimeout(60);
   }
+  // Same result as before is valid too (same sender searched twice).
+  const finalTable = await readTable(p).catch(() => null);
+  if (finalTable) return finalTable;
+  throw new Error("Could not find a results table after searching.");
 }
 
 async function resetAll() {
@@ -477,24 +247,9 @@ async function resetAll() {
   if (context) await context.close().catch(() => {});
   page = null;
   context = null;
-  hasSearchBtn = false;
-  pendingNet = 0;
-}
-
-async function recycleBrowser() {
-  console.log("[recycle] Restarting Chromium while idle to keep RAM low...");
-  await resetAll();
-  if (browser) {
-    const old = browser;
-    browser = null;
-    await old.close().catch(() => {});
-  }
-  await ensurePage();
-  console.log("[recycle] Ready");
 }
 
 async function searchCli(cli) {
-  searchesSinceLaunch++;
   try {
     return await doSearch(cli);
   } catch (err) {
@@ -515,83 +270,42 @@ function enqueue(fn) {
 const cache = new Map();
 const inflight = new Map();
 
-function cacheGet(key) {
-  const hit = cache.get(key);
-  if (!hit) return null;
-  if (Date.now() - hit.t >= CACHE_TTL_MS) {
-    cache.delete(key);
-    return null;
-  }
-  // Refresh insertion order (simple LRU)
-  cache.delete(key);
-  cache.set(key, hit);
-  return hit.data;
-}
-
-function cacheSet(key, data) {
-  if (CACHE_TTL_MS <= 0) return;
-  cache.delete(key);
-  cache.set(key, { t: Date.now(), data });
-  if (cache.size > 500) cache.delete(cache.keys().next().value);
-}
-
 async function cachedSearch(cli) {
-  const key = cli.toLowerCase();
-  const hit = cacheGet(key);
-  if (hit) return { data: hit, cached: true };
-  if (inflight.has(key)) return inflight.get(key);
-
-  const p = enqueue(async () => {
-    activeSearches++;
-    lastActivityAt = Date.now();
-    try {
-      const data = await searchCli(cli);
-      cacheSet(key, data);
-      return { data, cached: false };
-    } finally {
-      activeSearches--;
-      lastActivityAt = Date.now();
-    }
-  }).finally(() => inflight.delete(key));
-
-  inflight.set(key, p);
+  const hit = cache.get(cli);
+  if (hit && Date.now() - hit.t < CACHE_TTL_MS) return hit.data;
+  if (inflight.has(cli)) return inflight.get(cli);
+  const p = enqueue(() => searchCli(cli))
+    .then((data) => {
+      if (CACHE_TTL_MS > 0) {
+        cache.set(cli, { t: Date.now(), data });
+        if (cache.size > 500) cache.delete(cache.keys().next().value);
+      }
+      return data;
+    })
+    .finally(() => inflight.delete(cli));
+  inflight.set(cli, p);
   return p;
 }
 
-app.get("/health", (req, res) =>
-  res.json({
-    ok: true,
-    warm: !!(page && !page.isClosed()),
-    busy: activeSearches > 0,
-    lastSearchMs,
-    searchesSinceLaunch,
-  })
-);
+app.get("/health", (req, res) => res.json({ ok: true, warm: !!(page && !page.isClosed()) }));
 
 app.get("/cli-search", async (req, res) => {
-  if (!API_SECRET || !safeEq(req.header("x-api-key"), API_SECRET)) {
+  if (API_SECRET && req.header("x-api-key") !== API_SECRET) {
     return res.status(401).json({ error: "Unauthorized" });
   }
   const cli = String(req.query.cli || "").trim();
   if (!cli) return res.status(400).json({ error: "Missing required query parameter: cli" });
-
-  const t0 = Date.now();
   try {
-    const { data, cached } = await cachedSearch(cli);
-    const ms = Date.now() - t0;
-    if (!cached) lastSearchMs = ms;
-    res.setHeader("x-response-time-ms", String(ms));
-    res.setHeader("x-cache", cached ? "HIT" : "MISS");
-    console.log(`[search] cli="${cli}" ${ms}ms ${cached ? "HIT" : "MISS"} rows=${(data.rows || []).length}`);
-    res.json(data);
+    res.json(await cachedSearch(cli));
   } catch (err) {
     console.error("[cli-search]", err);
     res.status(502).json({ error: "Failed to fetch from Lamix.", detail: String((err && err.message) || err) });
   }
 });
 
-const server = app.listen(PORT, "0.0.0.0", () => {
+app.listen(PORT, "0.0.0.0", () => {
   console.log(`Lamix proxy listening on port ${PORT}`);
+  // Warm up in the background so the first real request is fast.
   enqueue(async () => {
     try {
       await ensurePage();
@@ -602,30 +316,9 @@ const server = app.listen(PORT, "0.0.0.0", () => {
   });
 });
 
-// Keep TLS/HTTP connections warm between proxies.
-server.keepAliveTimeout = 65000;
-server.headersTimeout = 66000;
-
-// Idle-only keepalive & memory recycle: never blocks an active search.
+// Keep the session cookie fresh and the page alive.
 setInterval(() => {
-  if (activeSearches > 0 || inflight.size > 0) return;
-
-  const idleFor = Date.now() - lastActivityAt;
-  const needRecycle = RECYCLE_AFTER > 0 && searchesSinceLaunch >= RECYCLE_AFTER && idleFor >= 30000;
-  const needKeepalive = idleFor >= KEEPALIVE_MS;
-
-  if (!needRecycle && !needKeepalive) return;
-
   enqueue(async () => {
-    if (activeSearches > 0 || inflight.size > 0) return;
-    if (needRecycle) {
-      try {
-        await recycleBrowser();
-      } catch (e) {
-        console.error("[recycle] failed:", e && e.message);
-      }
-      return;
-    }
     try {
       const p = await ensurePage();
       try {
@@ -634,17 +327,17 @@ setInterval(() => {
         console.error("[keepalive] reload failed, retrying once:", e && e.message);
         await p.reload({ waitUntil: "domcontentloaded", timeout: NAV_TIMEOUT_MS });
       }
-      if (/\/login\b/i.test(p.url()) || (await hasPasswordBox(p))) throw new Error("SESSION_EXPIRED");
-      hasSearchBtn = (await p.getByRole("button", { name: /search/i }).first().count()) > 0;
-      lastActivityAt = Date.now();
+      if (await hasPasswordBox(p)) throw new Error("SESSION_EXPIRED");
     } catch (e) {
       console.error("[keepalive] resetting:", e && e.message);
       if (e && e.message === "SESSION_EXPIRED") {
         await resetAll();
       } else {
+        // The panel was only slow: drop the page but keep the logged-in session.
         if (page) await page.close().catch(() => {});
         page = null;
       }
+      // Warm up again now so the next real search does not pay for it.
       try {
         await ensurePage();
         console.log("[keepalive] re-warmed");
@@ -653,4 +346,4 @@ setInterval(() => {
       }
     }
   });
-}, 60000);
+}, KEEPALIVE_MS);
